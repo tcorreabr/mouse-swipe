@@ -1,7 +1,9 @@
-class Mouse:
-    name = ""
-    input_device = None
-    swipe_buttons = []
+from dataclasses import dataclass, field
+from evdev import InputDevice
+from swipe_button import SwipeButton
 
-    def __init__(self, name):
-        self.name = name
+@dataclass
+class Mouse:
+    name: str
+    input_device: InputDevice | None = None
+    swipe_buttons: list[SwipeButton] = field(default_factory=list)
