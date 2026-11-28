@@ -1,77 +1,96 @@
 #!/usr/bin/python3
 
-import asyncio, copy, logging
+import asyncio
+import copy
+import logging
+import sys
 from evdev import InputDevice, ecodes, list_devices
 from systemd.journal import JournalHandler
+from devices import is_pointer
 from virtual_device import create_virtual_device, remove_virtual_device
 from config import read_config_file
 from mouse import Mouse
 
-def get_mouses():
-    logger.info("Searching for mouses..")
+SCAN_INTERVAL = 5  # seconds between scans for new mice
 
-    global device_paths
-    input_devices = [InputDevice(path) for path in list_devices()]
-    device_paths = set(d.path for d in input_devices)
-    mouses.clear()
+logger = logging.getLogger('mouse-swipe')
+virtual_device = None
+config_swipe_buttons = []
+config_ignore_devices = set()
 
-    for input_device in input_devices:
-        if input_device.name in config_ignore_devices:
-            logger.info("Ignoring device: " + input_device.name)
+grabbed = {}     # path -> asyncio.Task processing that mouse's events
+ignored = set()  # paths already inspected that are not mice (avoids reopening them on every scan)
+
+
+def release_mouse(mouse):
+    try:
+        if mouse.input_device:
+            mouse.input_device.ungrab()
+            mouse.input_device.close()
+    except OSError:
+        pass
+
+def grab_mouse(path, input_device):
+    """Grab the device and start a task that processes its events."""
+    input_device.grab()
+    logger.info(f"Mouse found: {input_device.name}")
+
+    mouse = Mouse(input_device.name)
+    mouse.input_device = input_device
+    mouse.swipe_buttons = copy.deepcopy(config_swipe_buttons)
+    grabbed[path] = asyncio.create_task(handle_mouse(path, mouse))
+
+def scan_mouses():
+    """Grab only new mice. Devices already grabbed are left untouched."""
+    present = set(list_devices())
+
+    # Paths that disappeared may be reused by another device; forget them.
+    ignored.intersection_update(present)
+
+    for path in present - set(grabbed) - ignored:
+        try:
+            input_device = InputDevice(path)
+        except OSError:
             continue
 
         try:
-            capabilities = input_device.capabilities(verbose=True)
-        except Exception:
-            continue
+            if input_device.name in config_ignore_devices:
+                logger.info(f"Ignoring device: {input_device.name}")
+                ignored.add(path)
+            elif not is_pointer(input_device):
+                ignored.add(path)
+            else:
+                grab_mouse(path, input_device)
+                continue  # ownership of the device moved to the mouse task
+        except OSError as e:
+            logger.warning(f"Failed to set up {path}: {e}")
 
-        keys = capabilities.get(("EV_KEY", 1), [])
-        rel_axes = capabilities.get(("EV_REL", 2), [])
+        input_device.close()
 
-        if ("BTN_RIGHT", 273) not in keys:
-            continue
-
-        if ("REL_X", 0) not in rel_axes or ("REL_Y", 1) not in rel_axes:
-            logger.info("Skipping " + input_device.name + ": no REL_X/REL_Y axes (not a pointer device)")
-            continue
-
-        logger.info("Mouse found: " + input_device.name)
-        mouse = Mouse(input_device.name)
-        mouse.input_device = input_device
-        mouse.swipe_buttons = copy.deepcopy(config_swipe_buttons)
-
-        try:
-            mouse.input_device.grab()
-        except Exception as e:
-            logger.warning("Failed to grab " + input_device.name + ": " + str(e))
-            continue
-
-        mouses.append(mouse)
-        tasks.append(asyncio.create_task(task_handle_mouse_events(mouse)))
-
-def ungrab_mouses():
-    for mouse in mouses:
-        try:
-            if mouse.input_device:
-                mouse.input_device.ungrab()
-        except Exception:
-            pass
+async def handle_mouse(path, mouse):
+    try:
+        await task_handle_mouse_events(mouse)
+    except OSError:
+        # Device disconnected: only this mouse is released, the service keeps running.
+        logger.info(f"Mouse disconnected: {mouse.name}")
+    finally:
+        release_mouse(mouse)
+        grabbed.pop(path, None)
 
 def get_button_code(button_name):
     """Get button code from button name (e.g., 'BTN_MIDDLE' or 'BTN_280')"""
     if button_name.startswith('BTN_') and button_name[4:].isdigit():
         # Extract numeric code from BTN_XXX format (e.g., BTN_280 -> 280)
         return int(button_name[4:])
-    else:
-        # Use ecodes mapping for named buttons
-        return ecodes.ecodes[button_name]
+    # Use ecodes mapping for named buttons
+    return ecodes.ecodes[button_name]
 
-def emulate_event(type, code, value):
-    virtual_device.write(type, code, value)
-    if (code == ecodes.REL_WHEEL):
-        virtual_device.write(type, ecodes.REL_WHEEL_HI_RES, 120 if value > 0 else -120)
-    if (code == ecodes.REL_HWHEEL):
-        virtual_device.write(type, ecodes.REL_HWHEEL_HI_RES, 120 if value > 0 else -120)
+def emulate_event(event_type, code, value):
+    virtual_device.write(event_type, code, value)
+    if code == ecodes.REL_WHEEL:
+        virtual_device.write(event_type, ecodes.REL_WHEEL_HI_RES, 120 if value > 0 else -120)
+    if code == ecodes.REL_HWHEEL:
+        virtual_device.write(event_type, ecodes.REL_HWHEEL_HI_RES, 120 if value > 0 else -120)
     virtual_device.syn()
 
 def emulate_key_press(keys):
@@ -90,9 +109,9 @@ async def task_handle_mouse_events(mouse):
         # By default, REL_WHEEL and REL_WHEEL_HI_RES are sent together in one sync.
         # Avoids emulating these two events separately causing duplicated (jumpy) scrolling.
         # Emulate REL_WHEEL_HI_RES properly on emulate_event instead.
-        if event.code == ecodes.REL_WHEEL_HI_RES or event.code == ecodes.REL_HWHEEL_HI_RES:
+        if event.code in (ecodes.REL_WHEEL_HI_RES, ecodes.REL_HWHEEL_HI_RES):
             should_forward = False
-        elif event.type == ecodes.EV_REL: # mouse movement or mouse wheel
+        elif event.type == ecodes.EV_REL:  # mouse movement or mouse wheel
             for swipe_button in mouse.swipe_buttons:
                 if swipe_button.pressed:
                     if swipe_button.freeze:
@@ -101,7 +120,7 @@ async def task_handle_mouse_events(mouse):
                     if event.code == ecodes.REL_X:
                         swipe_button.deltaX += event.value
 
-                        if abs(swipe_button.deltaX) > swipe_button.delta and not(swipe_button.moved):
+                        if abs(swipe_button.deltaX) > swipe_button.delta and not swipe_button.moved:
                             swipe_button.moved = True
 
                         if swipe_button.scroll and swipe_button.moved:
@@ -109,7 +128,7 @@ async def task_handle_mouse_events(mouse):
                     elif event.code == ecodes.REL_Y:
                         swipe_button.deltaY += event.value
 
-                        if abs(swipe_button.deltaY) > swipe_button.delta and not(swipe_button.moved):
+                        if abs(swipe_button.deltaY) > swipe_button.delta and not swipe_button.moved:
                             swipe_button.moved = True
 
                         if swipe_button.scroll and swipe_button.moved:
@@ -120,10 +139,10 @@ async def task_handle_mouse_events(mouse):
                     should_forward = False
                     swipe_button.pressed = event.value
 
-                    if not(swipe_button.pressed):
-                        if not(swipe_button.moved):
+                    if not swipe_button.pressed:
+                        if not swipe_button.moved:
                             emulate_key_press(swipe_button.click)
-                        elif not(swipe_button.scroll):
+                        elif not swipe_button.scroll:
                             if abs(swipe_button.deltaX) > abs(swipe_button.deltaY):
                                 emulate_key_press(swipe_button.swipe_right if swipe_button.deltaX > 0 else swipe_button.swipe_left)
                             else:
@@ -136,64 +155,36 @@ async def task_handle_mouse_events(mouse):
         if should_forward:
             emulate_event(event.type, event.code, event.value)
 
-async def task_detect_new_devices():
-    while True:
-        await asyncio.sleep(5)
-        current_paths = set(list_devices())
-        if current_paths != device_paths:
-            logger.info("Device change detected, restarting..")
-            # Cancel this task to trigger the cancelling of all tasks on gather
-            tasks[0].cancel()
-
-def cancel_tasks():
-    for task in tasks:
-        try:
-            if not task.done() and not task.cancelled():
-                task.cancel()
-        except Exception:
-            pass
-    for task in tasks:
-        try:
-            task.result()
-        except (Exception, asyncio.CancelledError):
-            pass
-
-async def run_tasks():
+async def run():
     try:
-        tasks.clear()
-        tasks.append(asyncio.create_task(task_detect_new_devices()))
-        get_mouses()
-        await asyncio.gather(*tasks)
-    except (Exception, asyncio.CancelledError):
-        pass
+        while True:
+            scan_mouses()
+            await asyncio.sleep(SCAN_INTERVAL)
     finally:
-        ungrab_mouses()
-        cancel_tasks()
+        # Shutdown: release all mice before exiting.
+        tasks = list(grabbed.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 if __name__ == "__main__":
-    mouses, tasks = [], []
-    device_paths = set()
-
     try:
-        logger = logging.getLogger('mouse-swipe')
         logger.addHandler(JournalHandler())
         logger.setLevel(logging.INFO)
-    except BaseException as e:
+    except Exception as e:
         print(e)
-        quit()
+        sys.exit(1)
 
     try:
         virtual_device = create_virtual_device()
         config_swipe_buttons, config_ignore_devices = read_config_file()
     except Exception as e:
         logger.info(e)
-        quit()
+        sys.exit(1)
 
-    while True:
-        try:
-            asyncio.run(run_tasks())
-        except KeyboardInterrupt:
-            print("Exiting..")
-            break
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        print("Exiting..")
 
     remove_virtual_device(virtual_device)
