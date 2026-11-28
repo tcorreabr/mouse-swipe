@@ -18,10 +18,17 @@ git clone https://github.com/tcorreabr/mouse-swipe.git && cd mouse-swipe
 sudo ./install
 ```
 
-## Uninstallation:
+## Uninstallation
 
 ```shell
 sudo ./uninstall
 ```
 
-If you have edited the /etc/mouse-swipe.conf file, you might want to make a backup of it before uninstalling.
+This removes the service and the installed files, but keeps your config at `/etc/mouse-swipe.conf`.
+
+To also remove the config file:
+
+```shell
+sudo ./uninstall --purge
+```
+

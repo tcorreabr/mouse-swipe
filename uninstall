@@ -1,5 +1,17 @@
 #! /usr/bin/env bash
+# Usage: sudo ./uninstall [--purge]
+#   --purge  also remove the config file (/etc/mouse-swipe.conf)
+
+PURGE=false
+[ "${1:-}" = "--purge" ] && PURGE=true
 
 systemctl disable mouse-swipe.service --now
-rm -rf /etc/systemd/system/mouse-swipe.service /etc/mouse-swipe.conf /usr/local/share/mouse-swipe
+rm -rf /etc/systemd/system/mouse-swipe.service /usr/local/share/mouse-swipe
 systemctl daemon-reload
+
+if $PURGE; then
+    rm -f /etc/mouse-swipe.conf
+    echo "Removed /etc/mouse-swipe.conf"
+else
+    echo "Kept /etc/mouse-swipe.conf (use --purge to remove it)."
+fi

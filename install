@@ -1,6 +1,16 @@
 #! /usr/bin/env bash
 
-cd src && mkdir -p /usr/local/share/mouse-swipe && cp config.py swipe_button.py main.py mouse.py virtual_device.py /usr/local/share/mouse-swipe
-cd ../data && cp mouse-swipe.service /etc/systemd/system && cp -u mouse-swipe.conf /etc
+set -euo pipefail
+
+cd src
+mkdir -p /usr/local/share/mouse-swipe
+cp config.py devices.py main.py mouse.py swipe_button.py virtual_device.py /usr/local/share/mouse-swipe
+
+cd ../data
+cp mouse-swipe.service /etc/systemd/system
+# Keep the user's existing config; only install the default one on first run.
+[ -e /etc/mouse-swipe.conf ] || cp mouse-swipe.conf /etc/mouse-swipe.conf
+
 systemctl daemon-reload
-systemctl enable mouse-swipe.service --now
+systemctl enable mouse-swipe.service
+systemctl restart mouse-swipe.service
